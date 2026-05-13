@@ -497,6 +497,59 @@ make HTSDIR=../htslib-vcf-avx-sanity bcftools
 | INFO scalar filter | public CCDG chr22 10k | `INFO/MQ>=50` | OK | 2.77 s | 0.91 s | 3.04x | `records=10000 hits_raw=522 hits_filter=10000 filter_rejects=9478 filter_materialize=0 fallbacks=0` |
 | FORMAT scalar filter | large CCDG-like synthetic, 2,048 samples | `FORMAT/AB>0.5` | OK | 7.13 s | 3.73 s | 1.91x | `records=20000 hits_raw=20000 hits_filter=20000 filter_rejects=0 filter_materialize=0 fallbacks=0` |
 
+## Phase 4: FORMAT-filter throughput
+
+The Phase 3 filter MVP proves the lazy API shape, but it also makes the next
+priority clear. Fixed-field and INFO filters are already mostly I/O plus raw
+line validation. FORMAT filters are now the primary remaining bottleneck:
+`FORMAT/AB>0.5` on the 2,048-sample CCDG-like synthetic corpus improved from
+7.13 s to 3.73 s, but it is still much slower than site-only lazy filters
+because the MVP finds a requested FORMAT value by re-walking sample text for
+each queried field and sample.
+
+The next phase should optimize FORMAT access itself, not broaden site filters.
+The goal is to keep Bonfield's lazy principle while making FORMAT predicates
+fast enough to matter for real `bcftools view -i/-e` workloads:
+
+- Parse the row FORMAT schema once.
+- Compile the filter's referenced FORMAT tags into row-local field indices.
+- Scan sample columns in a field-major way for only the referenced FORMAT tags.
+- Fill filter token value arrays directly from raw text, without constructing
+  BCF FORMAT blocks for rejected rows.
+- Preserve existing filter semantics for sample-wise `&` and `&&` logic.
+
+### Phase 4 implementation checklist
+
+- [ ] Profile the current Phase 3 FORMAT filter path and record where time is
+      spent: FORMAT key lookup, sample-column slicing, numeric conversion,
+      token filling, or raw output.
+- [ ] Add row-local FORMAT schema caching to `vcf_lazy.c`, including tag name,
+      field index, and sample field count validation.
+- [ ] Avoid rescanning the FORMAT column once per sample. Resolve each queried
+      FORMAT tag to an index once per row, then reuse it for all samples.
+- [ ] Add a field-major FORMAT filter extractor that scans each sample column
+      once for all FORMAT fields referenced by the filter, or once per queried
+      tag if that is simpler and still faster.
+- [ ] Extend lazy FORMAT numeric support beyond `Number=1` to indexed vector
+      queries such as `FORMAT/AD[:1]`, `FORMAT/PL[:2]`, and fixed-width
+      integer/float fields where filter semantics are unambiguous.
+- [ ] Keep GT-derived subscripts, genotype-category predicates, FORMAT strings,
+      regex/string hashes, and aggregate functions materialized until they have
+      dedicated tests and a clear lazy semantic model.
+- [ ] Preserve sample masks and existing sample-wise filter behavior, including
+      the difference between site-level `|`/`&` and sample-level `||`/`&&`.
+- [ ] Add focused tests for `FORMAT/DP`, `FORMAT/AB`, indexed `FORMAT/AD`,
+      a multi-FORMAT predicate such as `FORMAT/AB>0.5 & FORMAT/DP>10`, and an
+      unsupported FORMAT expression that proves fallback.
+- [ ] Add stats that distinguish FORMAT filter token hits, FORMAT schema cache
+      hits/misses, FORMAT sample scans, and FORMAT materialization fallback.
+- [ ] Benchmark the same expressions on small fixtures and on the large
+      2,048-sample corpus. The main comparison target is the Phase 3
+      `FORMAT/AB>0.5` result: 7.13 s baseline, 3.73 s lazy, 1.91x speedup.
+- [ ] Stop if a simpler field-major extractor reaches a broad FORMAT speedup;
+      do not add micro-specialized width-specific parsers unless the benchmark
+      proves they are needed.
+
 ## Current implementation snapshot
 
 Implemented in this branch:
