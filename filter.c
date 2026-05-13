@@ -43,6 +43,7 @@ THE SOFTWARE.  */
 #include "config.h"
 #include "filter.h"
 #include "bcftools.h"
+#include "vcf_lazy.h"
 
 #if ENABLE_PERL_FILTERS
 // Work around clang warning problems
@@ -4299,6 +4300,332 @@ void filter_destroy(filter_t *filter)
     free(filter);
 }
 
+static int filter_lazy_span_to_string(token_t *tok, const char *ptr, int len)
+{
+    if (len < 0 || ks_resize(&tok->str_value, (size_t)len + 1) < 0)
+        error("Could not allocate memory\n");
+    if (len)
+        memcpy(tok->str_value.s, ptr, len);
+    tok->str_value.s[len] = 0;
+    tok->str_value.l = len;
+    tok->nvalues = len;
+    tok->is_str = 1;
+    return 1;
+}
+
+static int filter_lazy_select_index(const char *ptr, int len, int idx,
+                                    const char **out, int *out_len)
+{
+    const char *p = ptr, *end = ptr + len;
+
+    if (idx < 0)
+        return 0;
+    for (int i = 0; ; i++)
+    {
+        const char *q = p;
+        while (q < end && *q != ',')
+            q++;
+        if (i == idx)
+        {
+            *out = p;
+            *out_len = (int)(q - p);
+            return 1;
+        }
+        if (q == end)
+            return 0;
+        p = q + 1;
+    }
+}
+
+static int filter_lazy_parse_int_span(const char *ptr, int len, double *out,
+                                      int *missing)
+{
+    char buf[64], *end = NULL;
+    long val;
+
+    *missing = 0;
+    if (len == 0 || (len == 1 && ptr[0] == '.'))
+    {
+        *missing = 1;
+        return 1;
+    }
+    if ((size_t)len >= sizeof(buf))
+        return 0;
+    memcpy(buf, ptr, len);
+    buf[len] = 0;
+    errno = 0;
+    val = strtol(buf, &end, 10);
+    if (end == buf || *end || errno == ERANGE)
+        return 0;
+    *out = val;
+    return 1;
+}
+
+static int filter_lazy_parse_float_span(const char *ptr, int len, double *out,
+                                        int *missing)
+{
+    char buf[128], *end = NULL;
+    float val;
+
+    *missing = 0;
+    if (len == 0 || (len == 1 && ptr[0] == '.'))
+    {
+        *missing = 1;
+        return 1;
+    }
+    if ((size_t)len >= sizeof(buf))
+        return 0;
+    memcpy(buf, ptr, len);
+    buf[len] = 0;
+    errno = 0;
+    val = strtof(buf, &end);
+    if (end == buf || *end || errno == ERANGE)
+        return 0;
+    *out = val;
+    return 1;
+}
+
+static int filter_lazy_set_qual(vcf_lazy_reader_t *reader, token_t *tok)
+{
+    const char *ptr;
+    int len, missing;
+
+    if (!vcf_lazy_reader_get_fixed(reader, VCF_LAZY_COL_QUAL, &ptr, &len))
+        return -1;
+    if (!filter_lazy_parse_float_span(ptr, len, &tok->values[0], &missing))
+        return -1;
+    if (missing)
+        bcf_double_set_missing(tok->values[0]);
+    tok->nvalues = 1;
+    return 1;
+}
+
+static int filter_lazy_set_pos(vcf_lazy_reader_t *reader, token_t *tok)
+{
+    const char *ptr;
+    int len, missing;
+
+    if (!vcf_lazy_reader_get_fixed(reader, VCF_LAZY_COL_POS, &ptr, &len))
+        return -1;
+    if (!filter_lazy_parse_int_span(ptr, len, &tok->values[0], &missing) || missing)
+        return -1;
+    tok->nvalues = 1;
+    return 1;
+}
+
+static int filter_lazy_set_fixed_string(vcf_lazy_reader_t *reader, token_t *tok,
+                                        int col)
+{
+    const char *ptr;
+    int len;
+
+    if (!vcf_lazy_reader_get_fixed(reader, col, &ptr, &len))
+        return -1;
+    return filter_lazy_span_to_string(tok, ptr, len);
+}
+
+static int filter_lazy_set_alt(vcf_lazy_reader_t *reader, token_t *tok)
+{
+    const char *ptr, *val;
+    int len, val_len;
+
+    if (!vcf_lazy_reader_get_fixed(reader, VCF_LAZY_COL_ALT, &ptr, &len))
+        return -1;
+    if (tok->idx >= 0)
+    {
+        if (!filter_lazy_select_index(ptr, len, tok->idx, &val, &val_len))
+        {
+            val = ".";
+            val_len = 1;
+        }
+        return filter_lazy_span_to_string(tok, val, val_len);
+    }
+    return filter_lazy_span_to_string(tok, ptr, len);
+}
+
+static int filter_lazy_set_info(vcf_lazy_reader_t *reader, token_t *tok)
+{
+    const char *ptr = NULL;
+    int len = 0, has_value = 0, ret, missing;
+
+    ret = vcf_lazy_reader_get_info(reader, tok->tag, &ptr, &len, &has_value);
+    if (ret < 0)
+        return -1;
+    if (tok->setter == filters_set_info_flag)
+    {
+        tok->values[0] = ret > 0 ? 1 : 0;
+        tok->nvalues = 1;
+        return 1;
+    }
+    if (ret == 0)
+    {
+        tok->nvalues = tok->str_value.l = 0;
+        return 1;
+    }
+    if (!has_value)
+        return -1;
+
+    if (tok->ht_type == BCF_HT_STR)
+        return filter_lazy_span_to_string(tok, ptr, len);
+    if (tok->ht_type == BCF_HT_REAL)
+    {
+        if (!filter_lazy_parse_float_span(ptr, len, &tok->values[0], &missing))
+            return -1;
+    }
+    else if (tok->ht_type == BCF_HT_INT)
+    {
+        if (!filter_lazy_parse_int_span(ptr, len, &tok->values[0], &missing))
+            return -1;
+    }
+    else
+        return -1;
+
+    tok->str_value.l = 0;
+    tok->nvalues = missing ? 0 : 1;
+    return 1;
+}
+
+static int filter_lazy_set_format_numeric(vcf_lazy_reader_t *reader,
+                                          token_t *tok)
+{
+    int nsamples = tok->nsamples;
+
+    tok->nval1 = 1;
+    tok->nvalues = nsamples;
+    hts_expand(double, tok->nvalues, tok->mvalues, tok->values);
+    for (int i = 0; i < nsamples; i++)
+        bcf_double_set_missing(tok->values[i]);
+
+    for (int i = 0; i < nsamples; i++)
+    {
+        const char *ptr, *val;
+        int len, val_len, ret, missing;
+
+        if (tok->usmpl && !tok->usmpl[i])
+            continue;
+        ret = vcf_lazy_reader_get_format(reader, tok->tag, i, &ptr, &len);
+        if (ret < 0)
+            return -1;
+        if (ret == 0)
+        {
+            tok->nvalues = 0;
+            return 1;
+        }
+        if (!filter_lazy_select_index(ptr, len, tok->idx, &val, &val_len))
+            continue;
+        if (tok->setter == filters_set_format_float)
+        {
+            if (!filter_lazy_parse_float_span(val, val_len, &tok->values[i], &missing))
+                return -1;
+        }
+        else if (tok->setter == filters_set_format_int)
+        {
+            if (!filter_lazy_parse_int_span(val, val_len, &tok->values[i], &missing))
+                return -1;
+        }
+        else
+            return -1;
+        if (missing)
+            bcf_double_set_missing(tok->values[i]);
+    }
+
+    return 1;
+}
+
+static int filter_lazy_set_value(filter_t *filter, vcf_lazy_reader_t *reader,
+                                 token_t *tok)
+{
+    if (tok->setter == filters_set_qual)
+        return filter_lazy_set_qual(reader, tok);
+    if (tok->setter == filters_set_pos)
+        return filter_lazy_set_pos(reader, tok);
+    if (tok->setter == filters_set_chrom)
+        return filter_lazy_set_fixed_string(reader, tok, VCF_LAZY_COL_CHROM);
+    if (tok->setter == filters_set_ref_string)
+        return filter_lazy_set_fixed_string(reader, tok, VCF_LAZY_COL_REF);
+    if (tok->setter == filters_set_alt_string)
+        return filter_lazy_set_alt(reader, tok);
+    if (tok->setter == filters_set_info ||
+        tok->setter == filters_set_info_flag)
+        return filter_lazy_set_info(reader, tok);
+    if (tok->setter == filters_set_format_int ||
+        tok->setter == filters_set_format_float)
+        return filter_lazy_set_format_numeric(reader, tok);
+    return 0;
+}
+
+static int filter_lazy_setter_supported(filter_t *filter, token_t *tok)
+{
+    if (!tok->setter)
+        return 1;
+    if (tok->setter == filters_set_qual ||
+        tok->setter == filters_set_pos ||
+        tok->setter == filters_set_chrom ||
+        tok->setter == filters_set_ref_string)
+        return 1;
+    if (tok->setter == filters_set_alt_string)
+        return tok->idx >= 0 || (tok->idx == -2 && tok->nidxs == 1 &&
+                                 tok->idxs && tok->idxs[0] < 0);
+    if (tok->setter == filters_set_info_flag)
+        return 1;
+    if (tok->setter == filters_set_info)
+        return tok->hl_type == BCF_HL_INFO &&
+               bcf_hdr_id2number(filter->hdr, BCF_HL_INFO, tok->hdr_id) == 1;
+    if (tok->setter == filters_set_format_int ||
+        tok->setter == filters_set_format_float)
+        return tok->hl_type == BCF_HL_FMT && tok->idx >= 0 &&
+               tok->idx != -3 && tok->nsamples == filter->nsamples &&
+               bcf_hdr_id2number(filter->hdr, BCF_HL_FMT, tok->hdr_id) == 1;
+    return 0;
+}
+
+int filter_can_test_lazy(filter_t *filter)
+{
+    if (!filter || filter->status != FILTER_OK || filter->n_ext)
+        return 0;
+
+    for (int i = 0; i < filter->nfilters; i++)
+    {
+        token_t *tok = &filter->filters[i];
+
+        if (tok->iext || tok->comparator)
+            return 0;
+        if (tok->func && tok->func != vector_logic_or &&
+            tok->func != vector_logic_and)
+            return 0;
+        if (tok->tok_type == TOK_VAL)
+        {
+            if (!filter_lazy_setter_supported(filter, tok))
+                return 0;
+            continue;
+        }
+
+        switch (tok->tok_type)
+        {
+            case TOK_LE:
+            case TOK_LT:
+            case TOK_EQ:
+            case TOK_BT:
+            case TOK_BE:
+            case TOK_NE:
+            case TOK_OR:
+            case TOK_AND:
+            case TOK_OR_VEC:
+            case TOK_AND_VEC:
+            case TOK_ADD:
+            case TOK_SUB:
+            case TOK_MULT:
+            case TOK_DIV:
+            case TOK_MODULO:
+                break;
+            default:
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
 int filter_test_ext(filter_t *filter, bcf1_t *rec, const uint8_t **samples, const void **ext)
 {
     if ( !filter->n_ext )
@@ -4330,10 +4657,13 @@ int filter_test_ext(filter_t *filter, bcf1_t *rec, const uint8_t **samples, cons
     return filter_test(filter,rec,samples);
 }
 
-int filter_test(filter_t *filter, bcf1_t *line, const uint8_t **samples)
+static int filter_test_core(filter_t *filter, bcf1_t *line,
+                            vcf_lazy_reader_t *lazy,
+                            const uint8_t **samples)
 {
     if ( filter->status != FILTER_OK ) error("Error: the caller did not check the filter status\n");
-    bcf_unpack(line, filter->max_unpack);
+    if ( line )
+        bcf_unpack(line, filter->max_unpack);
 
     int i, nstack = 0;
     for (i=0; i<filter->nfilters; i++)
@@ -4342,7 +4672,17 @@ int filter_test(filter_t *filter, bcf1_t *line, const uint8_t **samples)
         if ( filter->filters[i].tok_type == TOK_VAL )
         {
             if ( filter->filters[i].setter )    // variable, query the VCF line
-                filter->filters[i].setter(filter, line, &filter->filters[i]);
+            {
+                if ( lazy )
+                {
+                    int ret = filter_lazy_set_value(filter, lazy,
+                                                    &filter->filters[i]);
+                    if ( ret <= 0 )
+                        return -1;
+                }
+                else
+                    filter->filters[i].setter(filter, line, &filter->filters[i]);
+            }
             else if ( filter->filters[i].key )  // string constant
             {
                 filter->filters[i].str_value.l = 0;
@@ -4462,6 +4802,19 @@ int filter_test(filter_t *filter, bcf1_t *line, const uint8_t **samples)
     return filter->flt_stack[0]->pass_site;
 }
 
+int filter_test(filter_t *filter, bcf1_t *line, const uint8_t **samples)
+{
+    return filter_test_core(filter, line, NULL, samples);
+}
+
+int filter_test_lazy(filter_t *filter, vcf_lazy_reader_t *reader,
+                     const uint8_t **samples)
+{
+    if (!filter_can_test_lazy(filter))
+        return -1;
+    return filter_test_core(filter, NULL, reader, samples);
+}
+
 int filter_max_unpack(filter_t *flt)
 {
     return flt->max_unpack;
@@ -4506,4 +4859,3 @@ int filter_status(filter_t *filter)
 {
     return filter->status;
 }
-

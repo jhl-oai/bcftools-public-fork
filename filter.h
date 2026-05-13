@@ -28,6 +28,7 @@ THE SOFTWARE.  */
 #include <htslib/vcf.h>
 
 typedef struct _filter_t filter_t;
+typedef struct vcf_lazy_reader_t vcf_lazy_reader_t;
 
 /**
   *  @hdr:  BCF header file
@@ -48,6 +49,10 @@ void filter_destroy(filter_t *filter);
   *  Returns 1 if the expression is true and 0 if false.
   */
 int filter_test(filter_t *filter, bcf1_t *rec, const uint8_t **samples);
+
+int filter_can_test_lazy(filter_t *filter);
+int filter_test_lazy(filter_t *filter, vcf_lazy_reader_t *reader,
+                     const uint8_t **samples);
 
 /**
   *  filter_test_ext() - same as filter_test(), but sets some of the terms

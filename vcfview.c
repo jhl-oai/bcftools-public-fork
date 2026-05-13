@@ -40,6 +40,7 @@ THE SOFTWARE.  */
 #include "bcftools.h"
 #include "filter.h"
 #include "htslib/khash_str2int.h"
+#include "vcf_lazy.h"
 
 #define FLT_INCLUDE 1
 #define FLT_EXCLUDE 2
@@ -480,6 +481,306 @@ int subset_vcf(args_t *args, bcf1_t *line)
     return 1;
 }
 
+static int view_loop_legacy(args_t *args, bcf_hdr_t *out_hdr)
+{
+    while ( bcf_sr_next_line(args->files) )
+    {
+        bcf1_t *line = args->files->readers[0].buffer[0];
+        if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+        if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+    }
+    int ret = args->files->errnum;
+    if ( ret ) fprintf(stderr,"Error: %s\n", bcf_sr_strerror(args->files->errnum));
+    return ret;
+}
+
+static int view_loop_lazy(args_t *args, const char *fname, bcf_hdr_t *out_hdr)
+{
+    vcf_lazy_reader_t *reader = vcf_lazy_reader_open(fname, args->n_threads);
+    if ( !reader )
+    {
+        vcf_lazy_report_decline("open");
+        return view_loop_legacy(args, out_hdr);
+    }
+
+    if (args->sites_only && !args->n_samples && !args->filter && !args->calc_ac &&
+        !args->gt_type && !args->uncalled && !args->phased &&
+        !args->private_vars && !args->trim_alts && !args->trim_star_allele)
+        vcf_lazy_reader_set_sites_only(reader, 1);
+
+    int ret;
+    bcf1_t *line = NULL;
+    while ( (ret = vcf_lazy_reader_next(reader, args->hdr, &line)) > 0 )
+    {
+        if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+        if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+    }
+
+    if ( ret < 0 )
+    {
+        int errnum = vcf_lazy_reader_errnum(reader);
+        fprintf(stderr, "Error: lazy VCF parser failed%s%s\n",
+                errnum ? ": " : "", errnum ? strerror(errnum) : "");
+        ret = errnum ? errnum : 1;
+    }
+    else
+        ret = 0;
+
+    vcf_lazy_reader_print_stats(reader);
+    vcf_lazy_reader_close(reader);
+    return ret;
+}
+
+static int view_raw_has_filter_or_transform(args_t *args)
+{
+    return args->n_samples || args->calc_ac ||
+           args->known || args->novel || args->min_alleles ||
+           args->max_alleles || args->include || args->exclude ||
+           args->gt_type || args->private_vars || args->uncalled ||
+           args->phased || args->trim_alts || args->trim_star_allele;
+}
+
+static int view_raw_can_use(args_t *args, const char **reason)
+{
+    if ( !(args->output_type & FT_VCF) )
+    {
+        *reason = "raw_not_vcf_output";
+        return 0;
+    }
+    if ( args->write_index )
+    {
+        *reason = "raw_write_index";
+        return 0;
+    }
+    if ( view_raw_has_filter_or_transform(args) )
+    {
+        *reason = "raw_operation";
+        return 0;
+    }
+    if ( args->filter && !filter_can_test_lazy(args->filter) )
+    {
+        *reason = "raw_filter_unsupported";
+        return 0;
+    }
+
+    *reason = NULL;
+    return 1;
+}
+
+static int view_lazy_filter_pass(args_t *args, vcf_lazy_reader_t *reader,
+                                 int *pass_out)
+{
+    int pass = filter_test_lazy(args->filter, reader, NULL);
+    if ( pass < 0 )
+        return -1;
+    vcf_lazy_reader_count_filter(reader, pass);
+    if ( args->filter_logic==FLT_INCLUDE )
+        *pass_out = pass ? 1 : 0;
+    else
+        *pass_out = pass ? 0 : 1;
+    return 1;
+}
+
+static int view_loop_raw(args_t *args, const char *fname, bcf_hdr_t *out_hdr)
+{
+    vcf_lazy_reader_t *reader = vcf_lazy_reader_open(fname, args->n_threads);
+    if ( !reader )
+    {
+        vcf_lazy_report_decline("raw_open");
+        return view_loop_legacy(args, out_hdr);
+    }
+
+    int ret = 0;
+    while ( vcf_lazy_reader_next_raw(reader) )
+    {
+        int write_ret;
+
+        if ( !vcf_lazy_reader_validate_current(reader, bcf_hdr_nsamples(args->hdr)) )
+        {
+            bcf1_t *line = NULL;
+            ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+            if ( ret < 0 )
+                break;
+            if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+            if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+            continue;
+        }
+
+        if ( args->filter )
+        {
+            int pass = 0;
+            ret = view_lazy_filter_pass(args, reader, &pass);
+            if ( ret < 0 )
+            {
+                bcf1_t *line = NULL;
+                vcf_lazy_reader_count_filter_materialize(reader);
+                ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+                if ( ret < 0 )
+                    break;
+                if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+                if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+                continue;
+            }
+            if ( !pass )
+                continue;
+        }
+
+        ret = vcf_lazy_reader_parse_shared_current(reader, args->hdr);
+        if ( ret <= 0 )
+        {
+            bcf1_t *line = NULL;
+            if ( ret < 0 )
+                break;
+            ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+            if ( ret < 0 )
+                break;
+            if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+            if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+            continue;
+        }
+
+        write_ret = args->sites_only ?
+                    vcf_lazy_reader_write_current_sites(reader, args->out) :
+                    vcf_lazy_reader_write_current(reader, args->out);
+        if ( write_ret > 0 )
+            continue;
+        if ( write_ret < 0 )
+        {
+            ret = -1;
+            break;
+        }
+
+        bcf1_t *line = NULL;
+        ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+        if ( ret < 0 )
+            break;
+        if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+        if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+    }
+
+    if ( ret < 0 )
+    {
+        int errnum = vcf_lazy_reader_errnum(reader);
+        fprintf(stderr, "Error: lazy VCF raw writer failed%s%s\n",
+                errnum ? ": " : "", errnum ? strerror(errnum) : "");
+        ret = errnum ? errnum : 1;
+    }
+    else
+        ret = 0;
+
+    vcf_lazy_reader_print_stats(reader);
+    vcf_lazy_reader_close(reader);
+    return ret;
+}
+
+static int view_loop_lazy_filter(args_t *args, const char *fname,
+                                 bcf_hdr_t *out_hdr)
+{
+    vcf_lazy_reader_t *reader = vcf_lazy_reader_open(fname, args->n_threads);
+    if ( !reader )
+    {
+        vcf_lazy_report_decline("filter_open");
+        return view_loop_legacy(args, out_hdr);
+    }
+
+    int ret = 0;
+    while ( vcf_lazy_reader_next_raw(reader) )
+    {
+        bcf1_t *line = NULL;
+
+        if ( vcf_lazy_reader_validate_current(reader, bcf_hdr_nsamples(args->hdr)) )
+        {
+            int pass = 0;
+            ret = view_lazy_filter_pass(args, reader, &pass);
+            if ( ret > 0 && !pass )
+                continue;
+            if ( ret < 0 )
+                vcf_lazy_reader_count_filter_materialize(reader);
+        }
+
+        ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+        if ( ret < 0 )
+            break;
+        if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
+        if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
+    }
+
+    if ( ret < 0 )
+    {
+        int errnum = vcf_lazy_reader_errnum(reader);
+        fprintf(stderr, "Error: lazy VCF filter failed%s%s\n",
+                errnum ? ": " : "", errnum ? strerror(errnum) : "");
+        ret = errnum ? errnum : 1;
+    }
+    else
+        ret = 0;
+
+    vcf_lazy_reader_print_stats(reader);
+    vcf_lazy_reader_close(reader);
+    return ret;
+}
+
+static int view_lazy_can_use(args_t *args, const char *fname, const char **reason)
+{
+    if ( !vcf_lazy_enabled() )
+        return 0;
+    if ( !strcmp(fname, "-") )
+    {
+        *reason = "stdin";
+        return 0;
+    }
+    if ( args->files->nreaders != 1 )
+    {
+        *reason = "nreaders";
+        return 0;
+    }
+    if ( args->files->regions )
+    {
+        *reason = "regions";
+        return 0;
+    }
+    if ( args->files->targets )
+    {
+        *reason = "targets";
+        return 0;
+    }
+    if ( args->files->apply_filters )
+    {
+        *reason = "apply_filters";
+        return 0;
+    }
+
+    const htsFormat *format = hts_get_format(args->files->readers[0].file);
+    if ( !format || format->format != vcf )
+    {
+        *reason = "not_vcf";
+        return 0;
+    }
+
+    *reason = NULL;
+    return 1;
+}
+
+static int view_loop(args_t *args, const char *fname, bcf_hdr_t *out_hdr)
+{
+    const char *reason = NULL;
+    if ( view_lazy_can_use(args, fname, &reason) )
+    {
+        const char *raw_reason = NULL;
+        if ( view_raw_can_use(args, &raw_reason) )
+            return view_loop_raw(args, fname, out_hdr);
+        if ( vcf_lazy_stats_enabled() && raw_reason )
+            fprintf(stderr, "[lazy-vcf] raw_declined=%s\n", raw_reason);
+        if ( args->filter && filter_can_test_lazy(args->filter) )
+            return view_loop_lazy_filter(args, fname, out_hdr);
+        return view_loop_lazy(args, fname, out_hdr);
+    }
+
+    if ( vcf_lazy_enabled() )
+        vcf_lazy_report_decline(reason ? reason : "disabled");
+    return view_loop_legacy(args, out_hdr);
+}
+
 void set_allele_type (int *atype, char *atype_string)
 {
     *atype = ALLELE_NONREF;
@@ -822,16 +1123,7 @@ int main_vcfview(int argc, char *argv[])
 
     int ret = 0;
     if (!args->header_only)
-    {
-        while ( bcf_sr_next_line(args->files) )
-        {
-            bcf1_t *line = args->files->readers[0].buffer[0];
-            if ( line->errcode && out_hdr!=args->hdr ) error("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
-            if ( subset_vcf(args, line) && bcf_write1(args->out, out_hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->fn_out);
-        }
-        ret = args->files->errnum;
-        if ( ret ) fprintf(stderr,"Error: %s\n", bcf_sr_strerror(args->files->errnum));
-    }
+        ret = view_loop(args, fname, out_hdr);
 
     if (args->write_index)
     {
