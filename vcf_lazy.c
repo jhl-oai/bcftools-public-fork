@@ -30,10 +30,14 @@ THE SOFTWARE.  */
 #include <htslib/hts.h>
 #include <htslib/hts_endian.h>
 #include <htslib/kstring.h>
+#include <htslib/synced_bcf_reader.h>
+#include <htslib/tbx.h>
+#include "bcftools.h"
 #include "vcf_lazy.h"
 
 #define VCF_LAZY_MAX_FMT 64
 #define VCF_LAZY_MAX_WIDTH 256
+#define VCF_LAZY_MAX_CSI_COOR ((1LL << (14 + 30)) - 1)
 
 typedef enum
 {
@@ -78,13 +82,19 @@ vcf_lazy_fmt_op_t;
 struct vcf_lazy_reader_t
 {
     htsFile *fp;
+    tbx_t *tbx_idx;
+    hts_itr_t *itr;
     bcf1_t *line;
     kstring_t raw;
     kstring_t parse;
     vcf_lazy_span_t fixed[9];
     vcf_lazy_span_t *sample_cols;
+    vcf_lazy_span_t *format_keys;
+    vcf_lazy_span_t *format_sample_spans;
     vcf_lazy_span_t *spans;
     size_t m_sample_cols;
+    size_t m_format_keys;
+    size_t m_format_sample_spans;
     size_t m_spans;
     int32_t *ivals;
     size_t m_ivals;
@@ -98,14 +108,23 @@ struct vcf_lazy_reader_t
     int raw_spans_valid;
     int raw_has_format;
     int raw_nsamples;
+    int shared_valid;
+    int format_schema_valid;
+    int format_sample_spans_valid;
+    int format_sample_spans_nkeys;
+    int n_format_keys;
     int sites_only;
     int errnum;
     uint64_t records;
-    uint64_t hits_raw;
-    uint64_t hits_raw_sites;
     uint64_t hits_filter;
     uint64_t filter_rejects;
     uint64_t filter_materialize;
+    uint64_t format_filter_fallbacks;
+    uint64_t format_batch_rows;
+    uint64_t format_batch_tokens;
+    uint64_t format_sample_splits;
+    uint64_t format_vector_list_fills;
+    uint64_t hits_raw;
     uint64_t hits_sites;
     uint64_t hits_format;
     uint64_t hits_gt;
@@ -161,7 +180,11 @@ static int vcf_lazy_copy_line(kstring_t *dst, const kstring_t *src)
     return 0;
 }
 
-vcf_lazy_reader_t *vcf_lazy_reader_open(const char *fname, int n_threads)
+static vcf_lazy_reader_t *vcf_lazy_reader_open_core(const char *fname,
+                                                    int n_threads,
+                                                    const char *seq,
+                                                    hts_pos_t start,
+                                                    hts_pos_t end)
 {
     vcf_lazy_reader_t *reader = (vcf_lazy_reader_t *)calloc(1, sizeof(*reader));
     if (!reader)
@@ -170,34 +193,137 @@ vcf_lazy_reader_t *vcf_lazy_reader_open(const char *fname, int n_threads)
     reader->fp = hts_open(fname, "r");
     if (!reader->fp)
     {
-        free(reader);
-        return NULL;
+        goto fail;
     }
     if (n_threads > 0 && hts_set_threads(reader->fp, n_threads) < 0)
     {
-        hts_close(reader->fp);
-        free(reader);
-        return NULL;
+        goto fail;
     }
 
     bcf_hdr_t *hdr = bcf_hdr_read(reader->fp);
     if (!hdr)
     {
-        hts_close(reader->fp);
-        free(reader);
-        return NULL;
+        goto fail;
     }
     bcf_hdr_destroy(hdr);
 
     reader->line = bcf_init1();
     if (!reader->line)
     {
-        hts_close(reader->fp);
-        free(reader);
-        return NULL;
+        goto fail;
+    }
+
+    if (seq)
+    {
+        int tid;
+
+        if (start < 0 || end < start || end >= VCF_LAZY_MAX_CSI_COOR)
+            goto fail;
+        reader->tbx_idx = tbx_index_load3(fname, NULL,
+                                          HTS_IDX_SAVE_REMOTE|HTS_IDX_SILENT_FAIL);
+        if (!reader->tbx_idx)
+            goto fail;
+        tid = tbx_name2id(reader->tbx_idx, seq);
+        if (tid < 0)
+            goto fail;
+        reader->itr = tbx_itr_queryi(reader->tbx_idx, tid, start, end + 1);
+        if (!reader->itr)
+            goto fail;
     }
 
     return reader;
+
+fail:
+    if (reader->itr)
+        tbx_itr_destroy(reader->itr);
+    if (reader->tbx_idx)
+        tbx_destroy(reader->tbx_idx);
+    if (reader->line)
+        bcf_destroy1(reader->line);
+    if (reader->fp)
+        hts_close(reader->fp);
+    free(reader);
+    return NULL;
+}
+
+vcf_lazy_reader_t *vcf_lazy_reader_open(const char *fname, int n_threads)
+{
+    return vcf_lazy_reader_open_core(fname, n_threads, NULL, 0, 0);
+}
+
+vcf_lazy_reader_t *vcf_lazy_reader_open_region(const char *fname,
+                                               int n_threads,
+                                               const char *seq,
+                                               hts_pos_t start,
+                                               hts_pos_t end)
+{
+    return vcf_lazy_reader_open_core(fname, n_threads, seq, start, end);
+}
+
+int vcf_lazy_prepare_single_region(const char *regions_list,
+                                   int regions_is_file,
+                                   int regions_overlap,
+                                   char **seq_out,
+                                   hts_pos_t *start_out,
+                                   hts_pos_t *end_out,
+                                   const char **reason)
+{
+    bcf_sr_regions_t *reg;
+    char *seq;
+    hts_pos_t start, end;
+
+    *seq_out = NULL;
+    if (regions_is_file)
+    {
+        *reason = "regions_file";
+        return 0;
+    }
+    if (!regions_list)
+    {
+        *reason = "regions_positional";
+        return 0;
+    }
+    if (regions_overlap != 0)
+    {
+        *reason = "regions_overlap";
+        return 0;
+    }
+
+    reg = bcf_sr_regions_init(regions_list, 0, 0, 1, -2);
+    if (!reg)
+    {
+        *reason = "regions_parse";
+        return 0;
+    }
+    if (bcf_sr_regions_next(reg) < 0)
+    {
+        bcf_sr_regions_destroy(reg);
+        *reason = "regions_empty";
+        return 0;
+    }
+
+    seq = strdup(reg->seq_names[reg->iseq]);
+    start = reg->start;
+    end = reg->end;
+    if (!seq)
+    {
+        bcf_sr_regions_destroy(reg);
+        *reason = "regions_alloc";
+        return 0;
+    }
+    if (bcf_sr_regions_next(reg) == 0)
+    {
+        free(seq);
+        bcf_sr_regions_destroy(reg);
+        *reason = "regions_multi";
+        return 0;
+    }
+    bcf_sr_regions_destroy(reg);
+
+    *seq_out = seq;
+    *start_out = start;
+    *end_out = end;
+    return 1;
 }
 
 void vcf_lazy_reader_set_sites_only(vcf_lazy_reader_t *reader, int sites_only)
@@ -228,6 +354,45 @@ static int vcf_lazy_ensure_sample_cols(vcf_lazy_reader_t *reader, size_t n)
         return -1;
     reader->sample_cols = spans;
     reader->m_sample_cols = n;
+    return 0;
+}
+
+static void vcf_lazy_reset_row_cache(vcf_lazy_reader_t *reader)
+{
+    reader->raw_spans_valid = 0;
+    reader->raw_has_format = 0;
+    reader->raw_nsamples = 0;
+    reader->shared_valid = 0;
+    reader->format_schema_valid = 0;
+    reader->format_sample_spans_valid = 0;
+    reader->format_sample_spans_nkeys = 0;
+    reader->n_format_keys = 0;
+}
+
+static int vcf_lazy_ensure_format_keys(vcf_lazy_reader_t *reader, size_t n)
+{
+    if (n <= reader->m_format_keys)
+        return 0;
+    vcf_lazy_span_t *keys = (vcf_lazy_span_t *)realloc(reader->format_keys,
+                                                       n * sizeof(*keys));
+    if (!keys)
+        return -1;
+    reader->format_keys = keys;
+    reader->m_format_keys = n;
+    return 0;
+}
+
+static int vcf_lazy_ensure_format_sample_spans(vcf_lazy_reader_t *reader,
+                                               size_t n)
+{
+    if (n <= reader->m_format_sample_spans)
+        return 0;
+    vcf_lazy_span_t *spans = (vcf_lazy_span_t *)realloc(reader->format_sample_spans,
+                                                        n * sizeof(*spans));
+    if (!spans)
+        return -1;
+    reader->format_sample_spans = spans;
+    reader->m_format_sample_spans = n;
     return 0;
 }
 
@@ -1306,6 +1471,8 @@ static int vcf_lazy_parse_legacy(vcf_lazy_reader_t *reader,
 {
     reader->fallbacks++;
     reader->fallback_reason[reason]++;
+    bcf_clear1(reader->line);
+    reader->shared_valid = 0;
 
     if (vcf_lazy_copy_line(&reader->parse, &reader->raw) < 0)
     {
@@ -1325,13 +1492,18 @@ static int vcf_lazy_parse_legacy(vcf_lazy_reader_t *reader,
 
 int vcf_lazy_reader_next_raw(vcf_lazy_reader_t *reader)
 {
-    int ret = hts_getline(reader->fp, '\n', &reader->raw);
+    int ret = reader->itr ?
+              tbx_itr_next(reader->fp, reader->tbx_idx, reader->itr, &reader->raw) :
+              hts_getline(reader->fp, '\n', &reader->raw);
+    if (ret < -1)
+    {
+        reader->errnum = errno ? errno : EIO;
+        return -1;
+    }
     if (ret < 0)
         return 0;
 
-    reader->raw_spans_valid = 0;
-    reader->raw_has_format = 0;
-    reader->raw_nsamples = 0;
+    vcf_lazy_reset_row_cache(reader);
     reader->records++;
     return 1;
 }
@@ -1347,6 +1519,10 @@ int vcf_lazy_reader_validate_current(vcf_lazy_reader_t *reader, int nsamples)
     reader->raw_spans_valid = 0;
     reader->raw_has_format = 0;
     reader->raw_nsamples = 0;
+    reader->format_schema_valid = 0;
+    reader->format_sample_spans_valid = 0;
+    reader->format_sample_spans_nkeys = 0;
+    reader->n_format_keys = 0;
     memset(reader->fixed, 0, sizeof(reader->fixed));
 
     if (nsamples > 0 && vcf_lazy_ensure_sample_cols(reader, (size_t)nsamples) < 0)
@@ -1398,64 +1574,40 @@ int vcf_lazy_reader_parse_shared_current(vcf_lazy_reader_t *reader,
 {
     int ret;
 
+    if (reader->shared_valid)
+        return 1;
     bcf_clear1(reader->line);
     ret = vcf_lazy_parse_shared(reader, hdr);
     if (ret < 0)
         return -1;
-    return ret > 0 ? 1 : 0;
+    if (ret > 0)
+    {
+        reader->shared_valid = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int vcf_lazy_reader_shared_current(vcf_lazy_reader_t *reader,
+                                   const bcf_hdr_t *hdr,
+                                   bcf1_t **line_out)
+{
+    int ret = vcf_lazy_reader_parse_shared_current(reader, hdr);
+    if (ret > 0 && line_out)
+        *line_out = reader->line;
+    return ret;
 }
 
 int vcf_lazy_reader_materialize_current(vcf_lazy_reader_t *reader,
                                         const bcf_hdr_t *hdr,
                                         bcf1_t **line_out)
 {
-    bcf_clear1(reader->line);
+    if (!reader->shared_valid)
+        bcf_clear1(reader->line);
     if (vcf_lazy_try_format(reader, hdr) < 0)
         return -1;
 
     *line_out = reader->line;
-    return 1;
-}
-
-int vcf_lazy_reader_write_current(vcf_lazy_reader_t *reader, htsFile *out)
-{
-    if (vcf_write_line(out, &reader->raw) < 0)
-        return -1;
-
-    reader->hits_raw++;
-    return 1;
-}
-
-int vcf_lazy_reader_write_current_sites(vcf_lazy_reader_t *reader, htsFile *out)
-{
-    size_t cut = reader->raw.l;
-    int tabs = 0;
-
-    for (size_t i = 0; i < reader->raw.l; i++)
-    {
-        if (reader->raw.s[i] != '\t')
-            continue;
-        tabs++;
-        if (tabs == 8)
-        {
-            cut = i;
-            break;
-        }
-    }
-
-    if (tabs < 7)
-        return 0;
-
-    reader->parse.l = 0;
-    if (kputsn(reader->raw.s, cut, &reader->parse) < 0)
-    {
-        reader->errnum = ENOMEM;
-        return -1;
-    }
-    if (vcf_write_line(out, &reader->parse) < 0)
-        return -1;
-
-    reader->hits_raw_sites++;
     return 1;
 }
 
@@ -1521,53 +1673,456 @@ int vcf_lazy_reader_get_info(vcf_lazy_reader_t *reader, const char *tag,
     return 0;
 }
 
-int vcf_lazy_reader_get_format(vcf_lazy_reader_t *reader, const char *tag,
-                               int sample, const char **ptr, int *len)
+static int vcf_lazy_format_key_equal(const vcf_lazy_span_t *key,
+                                     const char *tag, size_t tag_len)
 {
-    const char *fmt, *fmt_end, *p, *sample_p, *sample_end;
-    size_t tag_len;
+    return (size_t)key->len == tag_len && memcmp(key->ptr, tag, tag_len) == 0;
+}
+
+static int vcf_lazy_parse_format_schema(vcf_lazy_reader_t *reader)
+{
+    const char *fmt, *fmt_end, *p;
     int idx = 0;
 
-    if (!reader || !reader->raw_spans_valid || !reader->raw_has_format ||
-        !tag || sample < 0 || sample >= reader->raw_nsamples)
+    if (!reader || !reader->raw_spans_valid || !reader->raw_has_format)
         return -1;
 
-    tag_len = strlen(tag);
     fmt = reader->fixed[VCF_LAZY_COL_FORMAT].ptr;
     fmt_end = fmt + reader->fixed[VCF_LAZY_COL_FORMAT].len;
+    if (fmt == fmt_end || (fmt_end - fmt == 1 && *fmt == '.'))
+        return -1;
+
+    reader->n_format_keys = 0;
     p = fmt;
     while (p <= fmt_end)
     {
         const char *next = memchr(p, ':', (size_t)(fmt_end - p));
         if (!next)
             next = fmt_end;
-        if ((size_t)(next - p) == tag_len && memcmp(p, tag, tag_len) == 0)
-            break;
+        if (next == p)
+            return -1;
+        if (vcf_lazy_ensure_format_keys(reader, (size_t)idx + 1) < 0)
+        {
+            reader->errnum = ENOMEM;
+            return -1;
+        }
+        for (int i = 0; i < idx; i++)
+        {
+            if (reader->format_keys[i].len == next - p &&
+                memcmp(reader->format_keys[i].ptr, p, (size_t)(next - p)) == 0)
+                return -1;
+        }
+        reader->format_keys[idx].ptr = p;
+        reader->format_keys[idx].len = (int)(next - p);
         idx++;
         if (next == fmt_end)
-            return 0;
+            break;
         p = next + 1;
     }
 
-    sample_p = reader->sample_cols[sample].ptr;
-    sample_end = sample_p + reader->sample_cols[sample].len;
-    for (int i = 0; i <= idx; i++)
-    {
-        const char *next = memchr(sample_p, ':', (size_t)(sample_end - sample_p));
-        if (!next)
-            next = sample_end;
-        if (i == idx)
-        {
-            *ptr = sample_p;
-            *len = (int)(next - sample_p);
-            return 1;
-        }
-        if (next == sample_end)
+    reader->n_format_keys = idx;
+    reader->format_schema_valid = 1;
+    return 1;
+}
+
+static int vcf_lazy_reader_format_index(vcf_lazy_reader_t *reader,
+                                        const char *tag)
+{
+    size_t tag_len;
+
+    if (!reader || !tag)
+        return -1;
+    if (!reader->format_schema_valid)
+        if (vcf_lazy_parse_format_schema(reader) < 0)
             return -1;
-        sample_p = next + 1;
+
+    tag_len = strlen(tag);
+    for (int i = 0; i < reader->n_format_keys; i++)
+        if (vcf_lazy_format_key_equal(&reader->format_keys[i], tag, tag_len))
+            return i;
+
+    return -2;
+}
+
+static int vcf_lazy_reader_split_format_samples(vcf_lazy_reader_t *reader,
+                                                int nkeys)
+{
+    int ret;
+
+    if (!reader || !reader->raw_spans_valid || !reader->raw_has_format)
+        return -1;
+    if (reader->format_sample_spans_valid &&
+        reader->format_sample_spans_nkeys >= nkeys)
+        return 1;
+    if (!reader->format_schema_valid)
+    {
+        ret = vcf_lazy_parse_format_schema(reader);
+        if (ret < 0)
+            return -1;
+    }
+    if (reader->n_format_keys <= 0)
+        return -1;
+    if (nkeys <= 0 || nkeys > reader->n_format_keys)
+        nkeys = reader->n_format_keys;
+
+    size_t nspans = (size_t)reader->raw_nsamples * nkeys;
+    if (vcf_lazy_ensure_format_sample_spans(reader, nspans) < 0)
+    {
+        reader->errnum = ENOMEM;
+        return -1;
     }
 
-    return -1;
+    for (int i = 0; i < reader->raw_nsamples; i++)
+    {
+        const char *p = reader->sample_cols[i].ptr;
+        const char *end = p + reader->sample_cols[i].len;
+
+        reader->format_sample_splits++;
+        for (int j = 0; j < nkeys; j++)
+        {
+            const char *next = memchr(p, ':', (size_t)(end - p));
+            if (!next)
+                next = end;
+            reader->format_sample_spans[(size_t)i * nkeys + j].ptr = p;
+            reader->format_sample_spans[(size_t)i * nkeys + j].len = (int)(next - p);
+            if (next == end)
+            {
+                if (j + 1 != reader->n_format_keys && j + 1 < nkeys)
+                    return -1;
+                break;
+            }
+            if (j + 1 == reader->n_format_keys)
+                return -1;
+            p = next + 1;
+        }
+    }
+
+    reader->format_sample_spans_valid = 1;
+    reader->format_sample_spans_nkeys = nkeys;
+    return 1;
+}
+
+static const vcf_lazy_span_t *vcf_lazy_reader_format_span(vcf_lazy_reader_t *reader,
+                                                          int field_idx,
+                                                          int sample)
+{
+    if (!reader || !reader->format_sample_spans_valid ||
+        field_idx < 0 || field_idx >= reader->format_sample_spans_nkeys ||
+        sample < 0 || sample >= reader->raw_nsamples)
+        return NULL;
+    return &reader->format_sample_spans[(size_t)sample * reader->format_sample_spans_nkeys + field_idx];
+}
+
+static int vcf_lazy_select_format_index(const char *ptr, int len, int idx,
+                                        const char **out, int *out_len)
+{
+    const char *p = ptr, *end = ptr + len;
+
+    if (idx < 0)
+        return 0;
+    for (int i = 0; ; i++)
+    {
+        const char *q = p;
+        while (q < end && *q != ',')
+            q++;
+        if (i == idx)
+        {
+            *out = p;
+            *out_len = (int)(q - p);
+            return 1;
+        }
+        if (q == end)
+            return 0;
+        p = q + 1;
+    }
+}
+
+static int vcf_lazy_parse_filter_numeric(const char *ptr, int len,
+                                         int is_float, double *out,
+                                         int *missing)
+{
+    const char *p = ptr, *end = ptr + len;
+
+    *missing = 0;
+    if (len == 0 || (len == 1 && ptr[0] == '.'))
+    {
+        *missing = 1;
+        return 1;
+    }
+    if (is_float)
+    {
+        float val;
+        if (!vcf_lazy_parse_float_value(&p, end, &val) || p != end)
+            return 0;
+        if (bcf_float_is_missing(val))
+            *missing = 1;
+        else
+            *out = val;
+        return 1;
+    }
+    else
+    {
+        int32_t val;
+        if (!vcf_lazy_parse_int_value(&p, end, &val) || p != end)
+            return 0;
+        if (val == bcf_int32_missing)
+            *missing = 1;
+        else
+            *out = val;
+        return 1;
+    }
+}
+
+static int vcf_lazy_fill_numeric_value(const vcf_lazy_span_t *span, int idx,
+                                       int is_float, double *dst)
+{
+    const char *val;
+    int val_len, missing;
+
+    if (!vcf_lazy_select_format_index(span->ptr, span->len, idx, &val, &val_len))
+    {
+        bcf_double_set_vector_end(*dst);
+        return 1;
+    }
+    if (!vcf_lazy_parse_filter_numeric(val, val_len, is_float, dst, &missing))
+        return -1;
+    if (missing)
+        bcf_double_set_missing(*dst);
+    return 1;
+}
+
+static int vcf_lazy_count_format_values(const vcf_lazy_span_t *span)
+{
+    int n = 1;
+
+    if (!span || span->len <= 0)
+        return 1;
+    for (int i = 0; i < span->len; i++)
+        if (span->ptr[i] == ',')
+            n++;
+    return n;
+}
+
+static int vcf_lazy_measure_format_width(vcf_lazy_reader_t *reader,
+                                         int field_idx)
+{
+    int width = 1;
+
+    for (int i = 0; i < reader->raw_nsamples; i++)
+    {
+        const vcf_lazy_span_t *span = vcf_lazy_reader_format_span(reader,
+                                                                  field_idx,
+                                                                  i);
+        int n;
+        if (!span)
+            return -1;
+        n = vcf_lazy_count_format_values(span);
+        if (n > width)
+            width = n;
+    }
+    return width;
+}
+
+static int vcf_lazy_request_nval1(const vcf_lazy_format_req_t *req,
+                                  int src_width)
+{
+    if (req->idx >= 0)
+        return 1;
+    if (req->nuidxs)
+        return req->nuidxs;
+    return src_width > 0 ? src_width : 1;
+}
+
+static int vcf_lazy_fill_numeric_request(vcf_lazy_reader_t *reader,
+                                         vcf_lazy_format_req_t *req,
+                                         int field_idx)
+{
+    int src_width = req->idx == 0 ? 1 :
+                    vcf_lazy_measure_format_width(reader, field_idx);
+    int nval1;
+
+    if (src_width < 0)
+        return -1;
+    if (req->idx == -2 && req->nidxs > 0 &&
+        req->idxs[req->nidxs - 1] >= 0 && req->nidxs > src_width)
+        return -1;
+
+    nval1 = vcf_lazy_request_nval1(req, src_width);
+    if (nval1 <= 0 || !req->values || !req->mvalues ||
+        !req->nvalues || !req->nval1)
+        return -1;
+
+    *req->nval1 = nval1;
+    *req->nvalues = nval1 * req->nsamples;
+    if (*req->nvalues > *req->mvalues)
+    {
+        double *values = (double *)realloc(*req->values,
+                                           (size_t)*req->nvalues * sizeof(**req->values));
+        if (!values)
+        {
+            reader->errnum = ENOMEM;
+            return -1;
+        }
+        *req->values = values;
+        *req->mvalues = *req->nvalues;
+    }
+    for (int i = 0; i < *req->nvalues; i++)
+        bcf_double_set_missing((*req->values)[i]);
+
+    if (req->idx == -2)
+        reader->format_vector_list_fills++;
+
+    for (int i = 0; i < req->nsamples; i++)
+    {
+        const vcf_lazy_span_t *span;
+        int selected = !req->usmpl || req->usmpl[i];
+
+        span = vcf_lazy_reader_format_span(reader, field_idx, i);
+        if (!span)
+            return -1;
+
+        if (req->idx >= 0)
+        {
+            double tmp;
+            double *dst = selected ? &(*req->values)[i] : &tmp;
+
+            if (req->idx >= src_width)
+            {
+                if (selected)
+                    bcf_double_set_missing((*req->values)[i]);
+                continue;
+            }
+            if (vcf_lazy_fill_numeric_value(span, req->idx, req->is_float,
+                                            dst) < 0)
+                return -1;
+        }
+        else if (req->idx == -2)
+        {
+            double *dst = *req->values + (size_t)i * nval1;
+            int kend = req->idxs[req->nidxs - 1] < 0 ? nval1 : req->nidxs;
+            int j = 0;
+
+            for (int k = 0; k < kend; k++)
+            {
+                if (k < req->nidxs && !req->idxs[k])
+                    continue;
+                if (selected)
+                {
+                    if (vcf_lazy_fill_numeric_value(span, k, req->is_float,
+                                                    &dst[j]) < 0)
+                        return -1;
+                }
+                else
+                {
+                    double tmp;
+                    if (vcf_lazy_fill_numeric_value(span, k, req->is_float,
+                                                    &tmp) < 0)
+                        return -1;
+                }
+                if (!selected)
+                {
+                    j++;
+                    continue;
+                }
+                j++;
+            }
+            if (!selected)
+                continue;
+            if (j == 0)
+                bcf_double_set_missing(dst[j++]);
+            while (j < nval1)
+                bcf_double_set_vector_end(dst[j++]);
+        }
+        else
+            return -1;
+    }
+
+    return 1;
+}
+
+int vcf_lazy_reader_fill_format_batch(vcf_lazy_reader_t *reader,
+                                      vcf_lazy_format_req_t *reqs,
+                                      int nreqs)
+{
+    int max_field_idx = -1;
+
+    if (!reader || !reqs || nreqs < 0)
+        return -1;
+    if (nreqs == 0)
+        return 1;
+
+    reader->format_batch_rows++;
+    reader->format_batch_tokens += (uint64_t)nreqs;
+    for (int i = 0; i < nreqs; i++)
+    {
+        reqs[i].field_idx = vcf_lazy_reader_format_index(reader, reqs[i].tag);
+        if (reqs[i].field_idx < -1)
+        {
+            if (reqs[i].nvalues)
+                *reqs[i].nvalues = 0;
+            continue;
+        }
+        if (reqs[i].field_idx < 0)
+            return -1;
+        if (reqs[i].field_idx > max_field_idx)
+            max_field_idx = reqs[i].field_idx;
+    }
+    if (max_field_idx >= 0 &&
+        vcf_lazy_reader_split_format_samples(reader, max_field_idx + 1) < 0)
+        return -1;
+
+    for (int i = 0; i < nreqs; i++)
+    {
+        int ret;
+
+        if (reqs[i].field_idx < 0)
+            continue;
+        ret = vcf_lazy_fill_numeric_request(reader, &reqs[i], reqs[i].field_idx);
+        if (ret < 0)
+            return -1;
+    }
+
+    return 1;
+}
+
+int vcf_lazy_reader_write_raw_current(vcf_lazy_reader_t *reader,
+                                      htsFile *out)
+{
+    if (!reader || !out || !reader->raw.s)
+        return -1;
+    if (vcf_write_line(out, &reader->raw) < 0)
+    {
+        reader->errnum = EIO;
+        return -1;
+    }
+    reader->hits_raw++;
+    return 0;
+}
+
+int vcf_lazy_reader_write_sites_current(vcf_lazy_reader_t *reader,
+                                        htsFile *out)
+{
+    const char *end;
+    size_t len;
+
+    if (!reader || !out || !reader->raw_spans_valid)
+        return -1;
+
+    end = reader->fixed[VCF_LAZY_COL_INFO].ptr + reader->fixed[VCF_LAZY_COL_INFO].len;
+    len = (size_t)(end - reader->raw.s);
+    reader->parse.l = 0;
+    if (kputsn(reader->raw.s, len, &reader->parse) < 0)
+    {
+        reader->errnum = ENOMEM;
+        return -1;
+    }
+    if (vcf_write_line(out, &reader->parse) < 0)
+    {
+        reader->errnum = EIO;
+        return -1;
+    }
+    reader->hits_sites++;
+    return 0;
 }
 
 void vcf_lazy_reader_count_filter(vcf_lazy_reader_t *reader, int pass)
@@ -1585,6 +2140,12 @@ void vcf_lazy_reader_count_filter_materialize(vcf_lazy_reader_t *reader)
         reader->filter_materialize++;
 }
 
+void vcf_lazy_reader_count_format_filter_fallback(vcf_lazy_reader_t *reader)
+{
+    if (reader)
+        reader->format_filter_fallbacks++;
+}
+
 static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
 {
     const char *format_start = NULL, *format_end = NULL, *sample_start = NULL;
@@ -1595,14 +2156,16 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
 
     if (reader->sites_only)
     {
-        int shared_ret = vcf_lazy_parse_shared(reader, hdr);
+        int shared_ret = reader->shared_valid ? 1 : vcf_lazy_parse_shared(reader, hdr);
         if (shared_ret <= 0)
         {
             bcf_clear1(reader->line);
+            reader->shared_valid = 0;
             if (shared_ret < 0)
                 return -1;
             return vcf_lazy_parse_legacy(reader, hdr, VCF_LAZY_REASON_SHARED_PARSE);
         }
+        reader->shared_valid = 1;
         reader->hits_sites++;
         return 0;
     }
@@ -1614,14 +2177,16 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
     if (vcf_lazy_format_is_negative_cached(reader, format_start, format_end, &reason))
         return vcf_lazy_parse_legacy(reader, hdr, reason);
 
-    int shared_ret = vcf_lazy_parse_shared(reader, hdr);
+    int shared_ret = reader->shared_valid ? 1 : vcf_lazy_parse_shared(reader, hdr);
     if (shared_ret <= 0)
     {
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         if (shared_ret < 0)
             return -1;
         return vcf_lazy_parse_legacy(reader, hdr, VCF_LAZY_REASON_SHARED_PARSE);
     }
+    reader->shared_valid = 1;
 
     if (format_end - format_start == 2 && format_start[0] == 'G' && format_start[1] == 'T')
     {
@@ -1633,6 +2198,7 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
             return 0;
         }
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         if (gt_ret < 0)
             return -1;
         return vcf_lazy_parse_legacy(reader, hdr, reason);
@@ -1643,6 +2209,7 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
     {
         vcf_lazy_remember_unsupported(reader, format_start, format_end, reason);
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         return vcf_lazy_parse_legacy(reader, hdr, reason);
     }
     if (!vcf_lazy_has_measured_width(ops, n_ops))
@@ -1655,6 +2222,7 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
             return 0;
         }
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         if (fixed_ret < 0)
             return -1;
         return vcf_lazy_parse_legacy(reader, hdr, reason);
@@ -1664,6 +2232,7 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
         !vcf_lazy_measure_widths(reader, ops, n_ops, nsamples, &reason))
     {
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         return vcf_lazy_parse_legacy(reader, hdr, reason);
     }
 
@@ -1671,6 +2240,7 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
     if (pack_ret <= 0)
     {
         bcf_clear1(reader->line);
+        reader->shared_valid = 0;
         if (pack_ret < 0)
             return -1;
         return vcf_lazy_parse_legacy(reader, hdr, reason);
@@ -1685,8 +2255,10 @@ static int vcf_lazy_try_format(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr)
 int vcf_lazy_reader_next(vcf_lazy_reader_t *reader, const bcf_hdr_t *hdr,
                          bcf1_t **line_out)
 {
-    if (!vcf_lazy_reader_next_raw(reader))
-        return 0;
+    int ret = vcf_lazy_reader_next_raw(reader);
+
+    if (ret <= 0)
+        return ret;
 
     if (vcf_lazy_reader_materialize_current(reader, hdr, line_out) < 0)
         return -1;
@@ -1705,11 +2277,12 @@ void vcf_lazy_reader_print_stats(vcf_lazy_reader_t *reader)
         return;
 
     fprintf(stderr,
-            "[lazy-vcf] records=%"PRIu64" hits_raw=%"PRIu64" hits_raw_sites=%"PRIu64" hits_filter=%"PRIu64" filter_rejects=%"PRIu64" filter_materialize=%"PRIu64" hits_sites=%"PRIu64" hits_format=%"PRIu64" hits_gt=%"PRIu64" fallbacks=%"PRIu64,
-            reader->records, reader->hits_raw, reader->hits_raw_sites,
-            reader->hits_filter, reader->filter_rejects,
-            reader->filter_materialize,
-            reader->hits_sites, reader->hits_format, reader->hits_gt,
+            "[lazy-vcf] records=%"PRIu64" hits_filter=%"PRIu64" filter_rejects=%"PRIu64" filter_materialize=%"PRIu64" format_filter_fallbacks=%"PRIu64" format_batch_rows=%"PRIu64" format_batch_tokens=%"PRIu64" format_sample_splits=%"PRIu64" format_vector_list_fills=%"PRIu64" hits_raw=%"PRIu64" hits_sites=%"PRIu64" hits_format=%"PRIu64" hits_gt=%"PRIu64" fallbacks=%"PRIu64,
+            reader->records, reader->hits_filter, reader->filter_rejects,
+            reader->filter_materialize, reader->format_filter_fallbacks,
+            reader->format_batch_rows, reader->format_batch_tokens,
+            reader->format_sample_splits, reader->format_vector_list_fills,
+            reader->hits_raw, reader->hits_sites, reader->hits_format, reader->hits_gt,
             reader->fallbacks);
     for (int i = 0; i < VCF_LAZY_N_REASONS; i++)
         if (reader->fallback_reason[i])
@@ -1722,6 +2295,10 @@ void vcf_lazy_reader_close(vcf_lazy_reader_t *reader)
 {
     if (!reader)
         return;
+    if (reader->itr)
+        tbx_itr_destroy(reader->itr);
+    if (reader->tbx_idx)
+        tbx_destroy(reader->tbx_idx);
     if (reader->fp)
         hts_close(reader->fp);
     if (reader->line)
@@ -1729,6 +2306,8 @@ void vcf_lazy_reader_close(vcf_lazy_reader_t *reader)
     free(reader->raw.s);
     free(reader->parse.s);
     free(reader->sample_cols);
+    free(reader->format_keys);
+    free(reader->format_sample_spans);
     free(reader->spans);
     free(reader->ivals);
     free(reader->fvals);

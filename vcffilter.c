@@ -40,6 +40,7 @@ THE SOFTWARE.  */
 #include "filter.h"
 #include "rbuf.h"
 #include "regidx.h"
+#include "vcf_lazy.h"
 
 // Logic of the filters: include or exclude sites which match the filters?
 #define FLT_INCLUDE 1
@@ -76,6 +77,10 @@ typedef struct _args_t
 
     char **argv, *output_fname, *targets_list, *regions_list, *mask_list;
     int argc, record_cmd_line, mask_is_file, mask_overlap, mask_negate;
+    int regions_is_file, regions_overlap, targets_overlap;
+    int lazy_region_active;
+    char *lazy_region_seq;
+    hts_pos_t lazy_region_start, lazy_region_end;
     regidx_t *mask;
     char *index_fn;
     int write_index;
@@ -208,6 +213,7 @@ static void destroy_data(args_t *args)
     free(args->tmpi);
     free(args->tmp_ac);
     if ( args->mask ) regidx_destroy(args->mask);
+    free(args->lazy_region_seq);
 }
 
 static void flush_buffer(args_t *args, int n)
@@ -466,6 +472,363 @@ static void _set_variant_boundaries(bcf1_t *rec, hts_pos_t *beg, hts_pos_t *end)
     *end = rec->pos + rec->rlen - 1;
 }
 
+static vcf_lazy_reader_t *vcffilter_open_lazy_reader(args_t *args, const char *fname)
+{
+    if ( args->lazy_region_active )
+        return vcf_lazy_reader_open_region(fname, args->n_threads,
+                                           args->lazy_region_seq,
+                                           args->lazy_region_start,
+                                           args->lazy_region_end);
+    return vcf_lazy_reader_open(fname, args->n_threads);
+}
+
+static int vcffilter_lazy_prepare_region(args_t *args, const char **reason)
+{
+    char *seq = NULL;
+    hts_pos_t start, end;
+
+    args->lazy_region_active = 0;
+    if ( !args->files->regions )
+        return 1;
+    if ( !vcf_lazy_prepare_single_region(args->regions_list,
+                                         args->regions_is_file,
+                                         args->regions_overlap,
+                                         &seq, &start, &end, reason) )
+        return 0;
+
+    free(args->lazy_region_seq);
+    args->lazy_region_seq = seq;
+    args->lazy_region_start = start;
+    args->lazy_region_end = end;
+    args->lazy_region_active = 1;
+    return 1;
+}
+
+static int vcffilter_lazy_parse_pos0(const char *ptr, int len, hts_pos_t *pos0)
+{
+    char buf[32], *end = NULL;
+    long long pos;
+
+    if ( len<=0 || (size_t)len>=sizeof(buf) )
+        return -1;
+    memcpy(buf, ptr, (size_t)len);
+    buf[len] = 0;
+    errno = 0;
+    pos = strtoll(buf, &end, 10);
+    if ( end==buf || *end || errno==ERANGE || pos<=0 )
+        return -1;
+    *pos0 = (hts_pos_t)pos - 1;
+    return 1;
+}
+
+static int vcffilter_lazy_targets_pass(args_t *args, vcf_lazy_reader_t *reader,
+                                       int *pass_out)
+{
+    const char *chrom, *pos_s;
+    int chrom_len, pos_len;
+    hts_pos_t pos0;
+    int overlap;
+
+    *pass_out = 1;
+    if ( !args->files->targets )
+        return 1;
+    if ( args->targets_overlap!=0 || args->files->targets_als )
+        return -1;
+    if ( !vcf_lazy_reader_get_fixed(reader, VCF_LAZY_COL_CHROM, &chrom, &chrom_len) ||
+         !vcf_lazy_reader_get_fixed(reader, VCF_LAZY_COL_POS, &pos_s, &pos_len) )
+        return -1;
+    if ( vcffilter_lazy_parse_pos0(pos_s, pos_len, &pos0)<0 )
+        return -1;
+    if ( ks_resize(&args->files->tmps, (size_t)chrom_len + 1)<0 )
+        return -1;
+    memcpy(args->files->tmps.s, chrom, (size_t)chrom_len);
+    args->files->tmps.s[chrom_len] = 0;
+    args->files->tmps.l = chrom_len;
+
+    overlap = bcf_sr_regions_overlap(args->files->targets, args->files->tmps.s,
+                                     pos0, pos0)==0 ? 1 : 0;
+    *pass_out = args->files->targets_exclude ? !overlap : overlap;
+    return 1;
+}
+
+static int vcffilter_bcf_targets_pass(args_t *args, bcf1_t *line,
+                                      int *pass_out)
+{
+    const char *chrom;
+    int overlap;
+
+    *pass_out = 1;
+    if ( !args->files->targets )
+        return 1;
+    if ( args->targets_overlap!=0 || args->files->targets_als )
+        return -1;
+    chrom = bcf_seqname(args->hdr, line);
+    if ( !chrom )
+        return -1;
+    overlap = bcf_sr_regions_overlap(args->files->targets, chrom,
+                                     line->pos, line->pos)==0 ? 1 : 0;
+    *pass_out = args->files->targets_exclude ? !overlap : overlap;
+    return 1;
+}
+
+static int vcffilter_lazy_filter_pass(args_t *args, vcf_lazy_reader_t *reader,
+                                      int *pass_out)
+{
+    int pass = filter_test_lazy(args->filter, reader, &args->smpl_pass);
+
+    if ( pass < 0 )
+        return -1;
+    vcf_lazy_reader_count_filter(reader, pass);
+    if ( args->filter_logic & FLT_EXCLUDE )
+        pass = pass ? 0 : 1;
+    *pass_out = pass ? 1 : 0;
+    return 1;
+}
+
+static int vcffilter_bcf_filter_pass(args_t *args, bcf1_t *line)
+{
+    int pass = 1;
+
+    if ( args->filter )
+    {
+        pass = filter_test(args->filter, line, &args->smpl_pass);
+        if ( args->filter_logic & FLT_EXCLUDE )
+            pass = pass ? 0 : 1;
+    }
+    return pass;
+}
+
+static int vcffilter_write_accepted(args_t *args, bcf1_t *line)
+{
+    bcf_unpack(line, BCF_UN_FLT);
+    if ( args->annot_mode & ANNOT_RESET || !line->d.n_flt )
+        bcf_add_filter(args->hdr, line, args->flt_pass);
+    return bcf_write1(args->out_fh, args->hdr, line);
+}
+
+static int vcffilter_loop_legacy(args_t *args)
+{
+    while ( bcf_sr_next_line(args->files) )
+    {
+        bcf1_t *line = bcf_sr_get_line(args->files, 0);
+        int pass = 1;
+        if ( args->filter )
+        {
+            pass = filter_test(args->filter, line, &args->smpl_pass);
+            if ( args->filter_logic & FLT_EXCLUDE ) pass = pass ? 0 : 1;
+        }
+        if ( args->mask )
+        {
+            hts_pos_t beg, end;
+            if ( args->mask_overlap==0 ) beg = end = line->pos;
+            else if ( args->mask_overlap==1 ) beg = line->pos, end = line->pos + line->rlen - 1;
+            else _set_variant_boundaries(line,&beg,&end);
+            int mpass = regidx_overlap(args->mask,bcf_seqname(args->hdr,line),beg,end,NULL) ? 0 : 1;
+            if ( args->mask_negate ) mpass = mpass ? 0 : 1;
+            pass &= mpass;
+        }
+        if ( args->soft_filter || args->set_gts || pass )
+        {
+            if ( pass )
+            {
+                bcf_unpack(line,BCF_UN_FLT);
+                if ( args->annot_mode & ANNOT_RESET || !line->d.n_flt ) bcf_add_filter(args->hdr, line, args->flt_pass);
+            }
+            else if ( args->soft_filter )
+            {
+                if ( (args->annot_mode & ANNOT_ADD) ) bcf_add_filter(args->hdr, line, args->flt_fail);
+                else bcf_update_filter(args->hdr, line, &args->flt_fail, 1);
+            }
+            if ( args->set_gts ) set_genotypes(args, line, pass);
+            if ( !args->rbuf_lines )
+            {
+                if ( bcf_write1(args->out_fh, args->hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
+            }
+            else
+                buffered_filters(args, line);
+        }
+    }
+    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
+    buffered_filters(args, NULL);
+    return 0;
+}
+
+static int vcffilter_loop_lazy_hard(args_t *args, const char *fname)
+{
+    vcf_lazy_reader_t *reader = vcffilter_open_lazy_reader(args, fname);
+    if ( !reader )
+    {
+        vcf_lazy_report_decline("filter_open");
+        return vcffilter_loop_legacy(args);
+    }
+
+    int ret = 0;
+    while ( (ret = vcf_lazy_reader_next_raw(reader)) > 0 )
+    {
+        bcf1_t *line = NULL;
+        int targets_checked = !args->files->targets;
+        int filter_checked = 0;
+
+        if ( vcf_lazy_reader_validate_current(reader, bcf_hdr_nsamples(args->hdr)) )
+        {
+            if ( args->files->targets )
+            {
+                int pass = 0;
+                ret = vcffilter_lazy_targets_pass(args, reader, &pass);
+                if ( ret > 0 )
+                {
+                    targets_checked = 1;
+                    if ( !pass )
+                        continue;
+                }
+            }
+            if ( ret >= 0 && args->filter )
+            {
+                int pass = 0;
+                ret = vcffilter_lazy_filter_pass(args, reader, &pass);
+                if ( ret > 0 )
+                {
+                    filter_checked = 1;
+                    if ( !pass )
+                        continue;
+                }
+                if ( ret < 0 )
+                    vcf_lazy_reader_count_filter_materialize(reader);
+            }
+        }
+
+        ret = vcf_lazy_reader_materialize_current(reader, args->hdr, &line);
+        if ( ret < 0 )
+            break;
+        if ( !targets_checked )
+        {
+            int target_pass = 1;
+            if ( vcffilter_bcf_targets_pass(args, line, &target_pass)<0 )
+            {
+                ret = -1;
+                break;
+            }
+            if ( !target_pass )
+                continue;
+        }
+        if ( !filter_checked && !vcffilter_bcf_filter_pass(args, line) )
+            continue;
+        if ( vcffilter_write_accepted(args, line)!=0 )
+        {
+            ret = -1;
+            break;
+        }
+    }
+
+    if ( ret < 0 )
+    {
+        int errnum = vcf_lazy_reader_errnum(reader);
+        fprintf(stderr, "Error: lazy VCF hard filter failed%s%s\n",
+                errnum ? ": " : "", errnum ? strerror(errnum) : "");
+        ret = errnum ? errnum : 1;
+    }
+    else
+        ret = 0;
+
+    vcf_lazy_reader_print_stats(reader);
+    vcf_lazy_reader_close(reader);
+    return ret;
+}
+
+static int vcffilter_lazy_can_use(args_t *args, const char *fname,
+                                  const char **reason)
+{
+    const htsFormat *format;
+
+    if ( !vcf_lazy_enabled() )
+        return 0;
+    if ( !strcmp(fname, "-") )
+    {
+        *reason = "stdin";
+        return 0;
+    }
+    if ( args->files->nreaders != 1 )
+    {
+        *reason = "nreaders";
+        return 0;
+    }
+    if ( !args->filter || !args->filter_logic )
+    {
+        *reason = "no_hard_filter";
+        return 0;
+    }
+    if ( args->soft_filter )
+    {
+        *reason = "soft_filter";
+        return 0;
+    }
+    if ( args->set_gts )
+    {
+        *reason = "set_gts";
+        return 0;
+    }
+    if ( args->mask_list || args->mask )
+    {
+        *reason = "mask";
+        return 0;
+    }
+    if ( args->snp_gap || args->indel_gap || args->rbuf_lines )
+    {
+        *reason = "buffered_filter";
+        return 0;
+    }
+    if ( args->annot_mode )
+    {
+        *reason = "annot_mode";
+        return 0;
+    }
+    if ( args->write_index )
+    {
+        *reason = "write_index";
+        return 0;
+    }
+    if ( args->output_type & FT_VCF )
+    {
+        *reason = "filter_vcf_output";
+        return 0;
+    }
+    if ( !filter_can_test_lazy(args->filter) )
+    {
+        *reason = "filter_unsupported";
+        return 0;
+    }
+    if ( !filter_lazy_uses_format(args->filter) )
+    {
+        *reason = "filter_no_format";
+        return 0;
+    }
+    if ( !vcffilter_lazy_prepare_region(args, reason) )
+        return 0;
+    if ( args->files->targets )
+    {
+        if ( args->targets_overlap!=0 )
+        {
+            *reason = "targets_overlap";
+            return 0;
+        }
+        if ( args->files->targets_als )
+        {
+            *reason = "targets_alleles";
+            return 0;
+        }
+    }
+
+    format = hts_get_format(args->files->readers[0].file);
+    if ( !format || format->format != vcf )
+    {
+        *reason = "not_vcf";
+        return 0;
+    }
+
+    *reason = NULL;
+    return 1;
+}
+
 static void usage(args_t *args)
 {
     fprintf(stderr, "\n");
@@ -510,9 +873,9 @@ int main_vcffilter(int argc, char *argv[])
     args->n_threads = 0;
     args->record_cmd_line = 1;
     args->clevel = -1;
-    int regions_is_file = 0, targets_is_file = 0;
-    int regions_overlap = 1;
-    int targets_overlap = 0;
+    int targets_is_file = 0;
+    args->regions_overlap = 1;
+    args->targets_overlap = 0;
     args->mask_overlap  = 1;
 
     static struct option loptions[] =
@@ -604,7 +967,7 @@ int main_vcffilter(int argc, char *argv[])
             case 't': args->targets_list = optarg; break;
             case 'T': args->targets_list = optarg; targets_is_file = 1; break;
             case 'r': args->regions_list = optarg; break;
-            case 'R': args->regions_list = optarg; regions_is_file = 1; break;
+            case 'R': args->regions_list = optarg; args->regions_is_file = 1; break;
             case 'e':
                 if ( args->filter_str ) error("Error: only one -i or -e expression can be given, and they cannot be combined\n");
                 args->filter_str = optarg; args->filter_logic |= FLT_EXCLUDE; break;
@@ -619,12 +982,12 @@ int main_vcffilter(int argc, char *argv[])
             case  9 : args->n_threads = strtol(optarg, 0, 0); break;
             case  8 : args->record_cmd_line = 0; break;
             case  3 :
-                regions_overlap = parse_overlap_option(optarg);
-                if ( regions_overlap < 0 ) error("Could not parse: --regions-overlap %s\n",optarg);
+                args->regions_overlap = parse_overlap_option(optarg);
+                if ( args->regions_overlap < 0 ) error("Could not parse: --regions-overlap %s\n",optarg);
                 break;
             case  4 :
-                targets_overlap = parse_overlap_option(optarg);
-                if ( targets_overlap < 0 ) error("Could not parse: --targets-overlap %s\n",optarg);
+                args->targets_overlap = parse_overlap_option(optarg);
+                if ( args->targets_overlap < 0 ) error("Could not parse: --targets-overlap %s\n",optarg);
                 break;
             case  10 : args->mask_list = optarg; break;
             case 'M' : args->mask_list = optarg; args->mask_is_file = 1; break;
@@ -659,8 +1022,8 @@ int main_vcffilter(int argc, char *argv[])
     if ( args->regions_list )
     {
         args->files->require_index = 1;
-        bcf_sr_set_opt(args->files,BCF_SR_REGIONS_OVERLAP,regions_overlap);
-        if ( bcf_sr_set_regions(args->files, args->regions_list, regions_is_file)<0 )
+        bcf_sr_set_opt(args->files,BCF_SR_REGIONS_OVERLAP,args->regions_overlap);
+        if ( bcf_sr_set_regions(args->files, args->regions_list, args->regions_is_file)<0 )
             error("Failed to read the regions: %s\n", args->regions_list);
     }
     else if ( optind+1 < argc )
@@ -670,14 +1033,14 @@ int main_vcffilter(int argc, char *argv[])
         kputs(argv[optind+1],&tmp);
         for (i=optind+2; i<argc; i++) { kputc(',',&tmp); kputs(argv[i],&tmp); }
         args->files->require_index = 1;
-        bcf_sr_set_opt(args->files,BCF_SR_REGIONS_OVERLAP,regions_overlap);
-        if ( bcf_sr_set_regions(args->files, tmp.s, regions_is_file)<0 )
+        bcf_sr_set_opt(args->files,BCF_SR_REGIONS_OVERLAP,args->regions_overlap);
+        if ( bcf_sr_set_regions(args->files, tmp.s, args->regions_is_file)<0 )
             error("Failed to read the regions: %s\n", args->regions_list);
         free(tmp.s);
     }
     if ( args->targets_list )
     {
-        bcf_sr_set_opt(args->files,BCF_SR_TARGETS_OVERLAP,targets_overlap);
+        bcf_sr_set_opt(args->files,BCF_SR_TARGETS_OVERLAP,args->targets_overlap);
         if ( bcf_sr_set_targets(args->files, args->targets_list,targets_is_file, 0)<0 )
             error("Failed to read the targets: %s\n", args->targets_list);
     }
@@ -688,49 +1051,18 @@ int main_vcffilter(int argc, char *argv[])
     if ( init_index2(args->out_fh,args->hdr,args->output_fname,&args->index_fn,
                      args->write_index)<0 )
         error("Error: failed to initialise index for %s\n",args->output_fname);
-    while ( bcf_sr_next_line(args->files) )
+
+    int ret = 0;
+    const char *lazy_reason = NULL;
+    if ( vcffilter_lazy_can_use(args, fname, &lazy_reason) )
+        ret = vcffilter_loop_lazy_hard(args, fname);
+    else
     {
-        bcf1_t *line = bcf_sr_get_line(args->files, 0);
-        int pass = 1;
-        if ( args->filter )
-        {
-            pass = filter_test(args->filter, line, &args->smpl_pass);
-            if ( args->filter_logic & FLT_EXCLUDE ) pass = pass ? 0 : 1;
-        }
-        if ( args->mask )
-        {
-            hts_pos_t beg, end;
-            if ( args->mask_overlap==0 ) beg = end = line->pos;
-            else if ( args->mask_overlap==1 ) beg = line->pos, end = line->pos + line->rlen - 1;
-            else _set_variant_boundaries(line,&beg,&end);
-            int mpass = regidx_overlap(args->mask,bcf_seqname(args->hdr,line),beg,end,NULL) ? 0 : 1;
-            if ( args->mask_negate ) mpass = mpass ? 0 : 1;
-            pass &= mpass;
-        }
-        if ( args->soft_filter || args->set_gts || pass )
-        {
-            if ( pass )
-            {
-                bcf_unpack(line,BCF_UN_FLT);
-                if ( args->annot_mode & ANNOT_RESET || !line->d.n_flt ) bcf_add_filter(args->hdr, line, args->flt_pass);
-            }
-            else if ( args->soft_filter )
-            {
-                if ( (args->annot_mode & ANNOT_ADD) ) bcf_add_filter(args->hdr, line, args->flt_fail);
-                else bcf_update_filter(args->hdr, line, &args->flt_fail, 1);
-            }
-            if ( args->set_gts ) set_genotypes(args, line, pass);
-            if ( !args->rbuf_lines )
-            {
-                if ( bcf_write1(args->out_fh, args->hdr, line)!=0 ) error("[%s] Error: cannot write to %s\n", __func__,args->output_fname);
-            }
-            else
-                buffered_filters(args, line);
-        }
+        if ( vcf_lazy_enabled() )
+            vcf_lazy_report_decline(lazy_reason ? lazy_reason : "disabled");
+        ret = vcffilter_loop_legacy(args);
     }
-    if ( args->files->errnum ) error("Error: %s\n", bcf_sr_strerror(args->files->errnum));
-    buffered_filters(args, NULL);
-    if ( args->write_index )
+    if ( !ret && args->write_index )
     {
         if ( bcf_idx_save(args->out_fh)<0 )
         {
@@ -743,5 +1075,5 @@ int main_vcffilter(int argc, char *argv[])
     destroy_data(args);
     bcf_sr_destroy(args->files);
     free(args);
-    return 0;
+    return ret;
 }
